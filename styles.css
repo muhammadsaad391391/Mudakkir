@@ -1207,6 +1207,7 @@ body:not(.dark-mode) .dark-only { display: none !important; }
   left: 0;
   width: 100vw;
   height: 100vh;
+  height: 100dvh; /* real visible height on mobile browsers / webviews */
   background-color: rgba(8, 17, 13, 0.6);
   z-index: 1000;
   display: flex;
@@ -1229,7 +1230,47 @@ body:not(.dark-mode) .dark-only { display: none !important; }
   max-width: 480px;
   box-shadow: var(--shadow-medium);
   overflow: hidden;
+  /* Never taller than the screen: header stays put, content scrolls inside */
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px) !important;
+  max-height: calc(100dvh - 32px) !important;
   animation: modalScaleUp 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.modal-card > .modal-header {
+  flex-shrink: 0;
+}
+.modal-card > .modal-form,
+.modal-card > .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+/* Keep Save / Start / Cancel buttons always reachable while the form scrolls */
+.modal-form .modal-actions {
+  position: sticky;
+  bottom: 0;
+  background-color: var(--card-bg);
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--border-color);
+  z-index: 2;
+}
+@media (max-width: 767px) {
+  .modal-overlay {
+    align-items: flex-start;
+    /* Leave room for the host app's bottom banner / system navigation bar */
+    padding: 8px 8px 88px;
+  }
+  .modal-card {
+    margin: auto 0;
+    max-height: calc(100vh - 96px) !important;
+    max-height: calc(100dvh - 96px) !important;
+  }
+  .modal-header { padding: 14px 16px; }
+  .modal-form { padding: 16px; gap: 12px; }
+  .modal-body { padding: 16px; }
 }
 .modal-large {
   max-width: 600px;
