@@ -104,7 +104,8 @@ class StateManager {
         if (!parsed.version || parsed.version < 5) {
           console.log("Upgrading state to v5 (No default active project, normal Sundays)...");
           const freshState = this.createInitialState();
-          this.save(freshState);
+          this.isPristine = true;
+          this.save(freshState, { noPush: true, noStamp: true });
           return freshState;
         }
         if (!parsed.completedPortions) {
@@ -120,18 +121,35 @@ class StateManager {
       console.error("localStorage load error:", e);
     }
     const freshState = this.createInitialState();
-    this.save(freshState);
+    this.isPristine = true;
+    this.save(freshState, { noPush: true, noStamp: true });
     return freshState;
   }
 
-  save(customState = null) {
+  // Replace local data with newer data that arrived from the cloud (does NOT push back)
+  applyRemote(remoteState) {
+    if (!remoteState.completedPortions) remoteState.completedPortions = [];
+    this.state = remoteState;
+    this.isPristine = false;
+    try {
+      localStorage.setItem(this.storageKey, JSON.stringify(remoteState));
+    } catch (e) {
+      console.error("localStorage save error:", e);
+    }
+    if (remoteState.settings) {
+      document.body.classList.toggle('dark-mode', remoteState.settings.theme === 'dark');
+    }
+  }
+
+  save(customState = null, opts = {}) {
     const stateToSave = customState || this.state;
     try {
+      if (!opts.noStamp) stateToSave._rev = Date.now(); // used to decide which device has the newest data
       localStorage.setItem(this.storageKey, JSON.stringify(stateToSave));
-      // Auto-push to cloud for seamless multi-device sync
-      if (typeof pushToCloud === "function") {
-        clearTimeout(window._syncDebounce);
-        window._syncDebounce = setTimeout(() => pushToCloud(stateToSave), 1500);
+      // Automatic cloud sync: push every change (debounced inside sync.js)
+      if (!opts.noPush) {
+        this.isPristine = false;
+        if (typeof pushToCloud === "function") pushToCloud(stateToSave);
       }
     } catch (e) {
       console.error("localStorage save error:", e);
@@ -2483,56 +2501,23 @@ function renderStats(container) {
 // E. SETTINGS VIEW
 function renderSettings(container) {
   const state = db.getState();
-  const currentKey = typeof getSyncKey === 'function' ? getSyncKey() : 'mudakkir_default_user';
 
   container.innerHTML = `
     <div style="display: flex; flex-direction: column; gap: 24px;">
       <div class="card pattern-bg" style="padding: 20px;">
         <h2 style="color: var(--primary-color);">Settings</h2>
-        <p style="color: var(--text-muted); font-size: 0.85rem;">One-click website refresh, universal multi-device sync, themes, and backups.</p>
+        <p style="color: var(--text-muted); font-size: 0.85rem;">Automatic multi-device sync, themes, and backups.</p>
       </div>
 
       <div class="plan-container">
         <div class="dashboard-main-col">
-          <!-- 🔄 BIG ONE-CLICK REFRESH CARD -->
-          <div class="card" style="border: 2px solid var(--secondary-color); background: rgba(23, 107, 82, 0.04);">
-            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px;">
-              <div>
-                <h3 style="color: var(--primary-color); margin: 0 0 4px; font-size: 1.15rem;">🔄 Refresh Website &amp; Sync</h3>
-                <p style="font-size: 0.82rem; color: var(--text-muted); margin: 0;">Reloads the app and synchronizes any updates between your laptop and phone immediately.</p>
-              </div>
-              <button id="simple-refresh-website-btn" class="btn btn-primary" style="padding: 10px 22px; font-size: 0.95rem; font-weight: 700; background: var(--secondary-color); color: #fff; box-shadow: 0 4px 12px rgba(23, 107, 82, 0.25);">
-                🔄 Refresh Now
-              </button>
-            </div>
-          </div>
-
-          <!-- 📱 LAPTOP & PHONE UNIVERSAL SYNC -->
+          <!-- ☁️ AUTOMATIC SYNC STATUS (read-only, nothing to press) -->
           <div class="card">
-            <h3 style="color: var(--text-main); margin-bottom: 8px;">📱 Multi-Device Universal Sync</h3>
-            <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;">
-              No complex API keys or accounts required. Just enter the <strong>same Sync Name</strong> on your laptop and your phone, and your data stays in sync automatically.
+            <h3 style="color: var(--text-main); margin-bottom: 8px;">☁️ Automatic Sync</h3>
+            <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 10px; line-height: 1.5;">
+              Everything you change is saved to your cloud database and shows up on all your devices immediately. Nothing to refresh or press.
             </p>
-
-            <div style="display: flex; flex-direction: column; gap: 12px;">
-              <div class="form-group" style="margin: 0;">
-                <label style="font-size: 0.8rem; font-weight: 700;">Your Sync Name / Secret Word</label>
-                <div style="display: flex; gap: 8px; margin-top: 4px;">
-                  <input type="text" id="universal-sync-key-input" class="form-input" value="${currentKey}" placeholder="e.g. saad_hifz" style="font-weight: 700; font-size: 0.95rem; max-width: 260px;">
-                  <button type="button" id="universal-save-key-btn" class="btn btn-primary btn-sm">Save Sync Name</button>
-                </div>
-                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 4px; display: block;">
-                  💡 Tip: Use your name or any word (e.g. <code>saad_quran</code>). Enter the exact same word on your phone!
-                </span>
-              </div>
-
-              <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px;">
-                <button type="button" id="universal-push-btn" class="btn btn-outline btn-sm">⬆️ Send Laptop Data to Cloud</button>
-                <button type="button" id="universal-pull-btn" class="btn btn-outline btn-sm">⬇️ Receive Cloud Data</button>
-              </div>
-
-              <div id="universal-sync-status" style="font-size: 0.82rem; color: var(--secondary-color); font-weight: 600; margin-top: 4px;"></div>
-            </div>
+            <div id="cloud-sync-status" style="font-size: 0.85rem; color: var(--secondary-color); font-weight: 600;">${typeof getCloudStatus === 'function' ? ({off:'⚪ Cloud sync not configured',connecting:'🟡 Connecting…',synced:'🟢 Synced — changes appear on all your devices automatically',saving:'🟡 Saving…',offline:'🔴 Offline — will sync automatically when back online'})[getCloudStatus()] : ''}</div>
           </div>
 
           <div class="card">
@@ -2585,55 +2570,6 @@ function renderSettings(container) {
   `;
 
   // Bindings
-  document.getElementById('simple-refresh-website-btn').onclick = () => {
-    if (typeof reloadAndRefreshWebsite === 'function') {
-      reloadAndRefreshWebsite();
-    } else {
-      window.location.reload();
-    }
-  };
-
-  const syncStatusMsg = document.getElementById('universal-sync-status');
-  document.getElementById('universal-save-key-btn').onclick = () => {
-    const inputVal = document.getElementById('universal-sync-key-input').value.trim();
-    if (!inputVal) {
-      showToast('Please enter a sync name.', 'warning');
-      return;
-    }
-    const cleanKey = setSyncKey(inputVal);
-    showToast(`Sync name set to "${cleanKey}". Uploading current progress...`, 'success');
-    if (typeof pushToCloud === 'function') {
-      pushToCloud(db.getState()).then(() => {
-        syncStatusMsg.innerText = '✅ Saved & Synced to Cloud!';
-      });
-    }
-  };
-
-  document.getElementById('universal-push-btn').onclick = async () => {
-    syncStatusMsg.innerText = 'Uploading to cloud…';
-    if (typeof pushToCloud === 'function') {
-      await pushToCloud(db.getState());
-      syncStatusMsg.innerText = '✅ Sent to Cloud! Now tap "Receive" on your other device.';
-      showToast('Data uploaded to cloud!', 'success');
-    }
-  };
-
-  document.getElementById('universal-pull-btn').onclick = async () => {
-    syncStatusMsg.innerText = 'Fetching latest data from cloud…';
-    if (typeof pullFromCloud === 'function') {
-      const res = await pullFromCloud();
-      if (res && res.ok && res.state) {
-        localStorage.setItem('mudakkir_state', JSON.stringify(res.state));
-        syncStatusMsg.innerText = '✅ Cloud data loaded! Reloading…';
-        showToast('Sync successful! Refreshing…', 'success');
-        setTimeout(() => window.location.reload(), 600);
-      } else {
-        syncStatusMsg.innerText = '⚠️ ' + (res?.error || 'No cloud data found for this sync name.');
-        showToast('No cloud data found for this name.', 'warning');
-      }
-    }
-  };
-
   document.getElementById('settings-rest-day').onchange = (e) => {
     db.updateSettings({ weeklyRestDay: e.target.value });
     showToast("Rest day updated.", "success");
@@ -2732,6 +2668,7 @@ function initRouter() {
   };
 
   window.addEventListener('hashchange', handleRoute);
+  window.__rerender = handleRoute; // used by cloud sync to redraw after remote changes
   handleRoute();
 }
 
@@ -3636,12 +3573,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // B. Bind Global Modals immediately
   bindGlobalModals();
 
-  // Auto-connect cloud sync if config was previously saved
-  if (typeof tryAutoConnect !== "undefined") {
-    tryAutoConnect().then(result => {
-      if (result.ok) console.log("[Sync] Auto-connected to Firebase.");
-    }).catch(() => {});
-  }
+  // Start automatic cloud sync (no buttons, no refresh needed)
+  if (typeof startCloudSync === "function") startCloudSync();
 
   // C. Setup header quick controls
   setupHeaderQuickControls();
@@ -3682,17 +3615,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // Setup header quick buttons
 function setupHeaderQuickControls() {
-  const refreshBtn = document.getElementById('refresh-website-header-btn');
-  if (refreshBtn) {
-    refreshBtn.onclick = () => {
-      if (typeof reloadAndRefreshWebsite === 'function') {
-        reloadAndRefreshWebsite();
-      } else {
-        window.location.reload();
-      }
-    };
-  }
-
   const themeToggle = document.getElementById('theme-toggle-header');
   if (themeToggle) {
     themeToggle.onclick = () => {

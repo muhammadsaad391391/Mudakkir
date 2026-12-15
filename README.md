@@ -11,11 +11,12 @@ Muddakir is a beautiful, distraction-free, privacy-first Single Page Application
 - **Weak Spot Logging**: Ticking "Hard" on any page check-in automatically logs it as a weak spot for targeted revision.
 - **Interactive Graphs**: View planned target lines vs. actual progress graphs starting dynamically from your active study dates.
 - **Log History Editor**: Modify any logged day's performance metrics directly from the Stats page.
+- **Automatic Multi-device Sync**: change anything on any device and it shows up everywhere immediately, with no buttons or refreshing. One-time setup: run `supabase-setup.sql` in Supabase and put the project URL + anon key in `cloud-config.js`.
 - **Local-first Backup**: Export all progress records to JSON and restore them instantly.
 
 ## Tech Stack
 - **Frontend**: HTML5, Vanilla JavaScript (ES6+), CSS3 Variables & Flexbox/Grid
-- **Database**: In-browser local storage (`localStorage`)
+- **Database**: Supabase (cloud, automatic realtime sync across all devices); `localStorage` is only an offline cache
 
 ## Installation & Setup
 

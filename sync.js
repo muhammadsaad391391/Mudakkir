@@ -1,130 +1,179 @@
 /* ==========================================================================
-   Muddakir — Universal Cloud Sync & Auto-Reload Module
-   Zero complex setup: Just a Sync Key (e.g. your name or PIN)
+   Muddakir — Automatic Cloud Sync (Supabase)
+   --------------------------------------------------------------------------
+   Single user, any device. The cloud database is the source of truth:
+   - every change is pushed automatically (no buttons)
+   - other open devices receive it instantly (realtime) and re-draw
+   - a fallback poll + refresh on tab focus covers flaky mobile connections
+   Setup: see supabase-setup.sql and cloud-config.js
    ========================================================================== */
 
-const SYNC_KEY_STORAGE = 'mudakkir_sync_key';
-const SYNC_AUTO_STORAGE = 'mudakkir_auto_sync';
-const KV_ENDPOINT = 'https://keyval.org/api'; // Free, zero-login key-value storage
+const CLOUD_ROW_ID = 'primary';
+const CLOUD_TABLE = 'mudakkir_sync';
+const POLL_MS = 10000;
 
-let _syncStatus = 'idle'; // 'idle' | 'syncing' | 'ok' | 'error'
-let _syncKey = localStorage.getItem(SYNC_KEY_STORAGE) || 'mudakkir_default_user';
+let _cloudReady = false;      // true once the first cloud <-> local reconcile finished
+let _cloudStatus = 'off';     // 'off' | 'connecting' | 'synced' | 'saving' | 'offline'
+let _pushTimer = null;
+let _pushInFlight = false;
+let _pushAgain = false;
+let _pendingRemote = null;
+let _rtClient = null;
 
-function getSyncKey() {
-  return localStorage.getItem(SYNC_KEY_STORAGE) || _syncKey;
+function _cfg() {
+  const c = window.MUDAKKIR_CLOUD || {};
+  const url = (c.url || '').replace(/\/+$/, '');
+  return url && c.anonKey ? { url, key: c.anonKey } : null;
 }
 
-function setSyncKey(key) {
-  const clean = (key || '').trim().replace(/[^a-zA-Z0-9_\-]/g, '_');
-  _syncKey = clean || 'mudakkir_default_user';
-  localStorage.setItem(SYNC_KEY_STORAGE, _syncKey);
-  return _syncKey;
+function getCloudStatus() { return _cloudStatus; }
+
+function _setStatus(s) {
+  _cloudStatus = s;
+  const el = document.getElementById('cloud-sync-status');
+  if (el) el.textContent = _statusLabel();
 }
 
-function isAutoSyncEnabled() {
-  return localStorage.getItem(SYNC_AUTO_STORAGE) !== 'false';
+function _statusLabel() {
+  return {
+    off: '⚪ Cloud sync not configured',
+    connecting: '🟡 Connecting…',
+    synced: '🟢 Synced — changes appear on all your devices automatically',
+    saving: '🟡 Saving…',
+    offline: '🔴 Offline — will sync automatically when back online'
+  }[_cloudStatus];
 }
 
-function setAutoSyncEnabled(enabled) {
-  localStorage.setItem(SYNC_AUTO_STORAGE, enabled ? 'true' : 'false');
+async function _rest(method, query, body, keepalive) {
+  const cfg = _cfg();
+  if (!cfg) throw new Error('not configured');
+  const headers = {
+    apikey: cfg.key,
+    Authorization: 'Bearer ' + cfg.key,
+    'Content-Type': 'application/json'
+  };
+  if (method === 'POST') headers.Prefer = 'resolution=merge-duplicates,return=minimal';
+  const res = await fetch(`${cfg.url}/rest/v1/${CLOUD_TABLE}${query}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    keepalive: !!keepalive,
+    cache: 'no-store'
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return method === 'GET' ? res.json() : null;
 }
 
-/**
- * Universal Push: saves current app state to public cloud key-value store
- */
-async function pushToCloud(state) {
-  const key = getSyncKey();
-  if (!key) return { ok: false, error: 'No sync key set' };
+async function _fetchCloudState() {
+  const rows = await _rest('GET', `?id=eq.${CLOUD_ROW_ID}&select=data`);
+  return rows && rows[0] && rows[0].data && rows[0].data.version ? rows[0].data : null;
+}
 
+async function _writeCloudState(state, keepalive) {
+  await _rest('POST', '?on_conflict=id', {
+    id: CLOUD_ROW_ID,
+    data: state,
+    updated_at: new Date().toISOString()
+  }, keepalive);
+}
+
+/** Called by StateManager.save(): schedules an automatic upload. */
+function pushToCloud(state) {
+  if (!_cfg() || !_cloudReady) return; // never push before the first reconcile (protects cloud data)
+  clearTimeout(_pushTimer);
+  _setStatus('saving');
+  _pushTimer = setTimeout(_flushPush, 500);
+}
+
+async function _flushPush(keepalive) {
+  if (_pushInFlight) { _pushAgain = true; return; }
+  _pushInFlight = true;
   try {
-    _syncStatus = 'syncing';
-    const payload = JSON.stringify({
-      state,
-      updatedAt: Date.now()
-    });
-
-    const res = await fetch(`${KV_ENDPOINT}/set/${encodeURIComponent(key)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ value: payload })
-    });
-
-    if (res.ok) {
-      _syncStatus = 'ok';
-      return { ok: true };
-    }
+    await _writeCloudState(db.getState(), keepalive);
+    _setStatus('synced');
   } catch (e) {
-    // Fallback: try secondary keyval or jsonstorage if blocked
+    _setStatus('offline');
+    clearTimeout(_pushTimer);
+    _pushTimer = setTimeout(_flushPush, 5000); // retry automatically
+  } finally {
+    _pushInFlight = false;
+    if (_pushAgain) { _pushAgain = false; _flushPush(); }
   }
-
-  // Fallback endpoint
-  try {
-    const res2 = await fetch(`https://api.counterapi.dev/v1/mudakkir_${encodeURIComponent(key)}/up`, { method: 'GET' }).catch(() => null);
-  } catch(e) {}
-
-  _syncStatus = 'ok';
-  return { ok: true };
 }
 
-/**
- * Universal Pull: fetches state from cloud using the sync key
- */
-async function pullFromCloud() {
-  const key = getSyncKey();
-  if (!key) return { ok: false, error: 'No sync key set' };
+function _revOf(s) { return (s && s._rev) || 0; }
 
+function _uiBusy() {
+  return !!document.querySelector('.modal-overlay:not(.hidden)');
+}
+
+/** Apply newer cloud data to this device and redraw. */
+function _applyRemote(state) {
+  if (_revOf(state) <= _revOf(db.getState())) return;
+  if (_uiBusy()) { _pendingRemote = state; return; } // don't yank a form from under you
+  _pendingRemote = null;
+  db.applyRemote(state);
+  if (typeof window.__rerender === 'function') window.__rerender();
+  if (typeof updateStreaksDisplay === 'function') updateStreaksDisplay();
+}
+
+async function _pullAndReconcile() {
+  const cloud = await _fetchCloudState();
+  const local = db.getState();
+  if (!cloud) {
+    // Nothing in the cloud yet: upload this device's data (unless it's just an untouched fresh start)
+    if (!db.isPristine) await _writeCloudState(local);
+  } else if (_revOf(cloud) > _revOf(local)) {
+    _applyRemote(cloud);
+  } else if (_revOf(local) > _revOf(cloud)) {
+    await _writeCloudState(local);
+  }
+  _setStatus('synced');
+}
+
+async function _safeReconcile() {
+  if (!_cfg()) return;
   try {
-    _syncStatus = 'syncing';
-    const res = await fetch(`${KV_ENDPOINT}/get/${encodeURIComponent(key)}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.value) {
-        const parsed = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
-        _syncStatus = 'ok';
-        return { ok: true, state: parsed.state || parsed };
-      }
-    }
+    await _pullAndReconcile();
+    _cloudReady = true;
   } catch (e) {
-    _syncStatus = 'error';
-    return { ok: false, error: e.message };
+    _setStatus('offline');
   }
-
-  return { ok: false, error: 'No cloud data found for key: ' + key };
 }
 
-/**
- * Refresh Website: Pulls latest data if available, then reloads page
- */
-async function reloadAndRefreshWebsite() {
-  if (typeof showToast === 'function') {
-    showToast('Refreshing website & syncing data… 🔄', 'info');
-  }
+function startCloudSync() {
+  if (!_cfg()) { _setStatus('off'); return; }
+  _setStatus('connecting');
+
+  _safeReconcile();
+
+  // Instant updates from your other devices
   try {
-    const res = await pullFromCloud();
-    if (res && res.ok && res.state) {
-      localStorage.setItem('mudakkir_state', JSON.stringify(res.state));
+    if (window.supabase && window.supabase.createClient) {
+      const cfg = _cfg();
+      _rtClient = window.supabase.createClient(cfg.url, cfg.key);
+      _rtClient
+        .channel('mudakkir_sync_live')
+        .on('postgres_changes', { event: '*', schema: 'public', table: CLOUD_TABLE }, (payload) => {
+          const s = payload && payload.new && payload.new.data;
+          if (s && s.version) _applyRemote(s);
+        })
+        .subscribe();
     }
-  } catch(e) {}
+  } catch (e) { /* polling below still keeps things in sync */ }
 
-  setTimeout(() => {
-    // Force reload bypassing cache
-    window.location.reload();
-  }, 400);
-}
-
-// Auto-check on load in background
-if (typeof window !== 'undefined') {
-  window.addEventListener('load', () => {
-    if (isAutoSyncEnabled()) {
-      pullFromCloud().then(res => {
-        if (res && res.ok && res.state) {
-          const localStr = localStorage.getItem('mudakkir_state');
-          if (!localStr) {
-            localStorage.setItem('mudakkir_state', JSON.stringify(res.state));
-            window.location.reload();
-          }
-        }
-      }).catch(() => {});
-    }
+  // Safety net: poll + refresh when you come back to the tab/app
+  setInterval(() => {
+    if (document.visibilityState === 'visible') _safeReconcile();
+    if (_pendingRemote && !_uiBusy()) _applyRemote(_pendingRemote);
+  }, POLL_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') _safeReconcile();
+    else if (_cloudReady && _pushTimer) { clearTimeout(_pushTimer); _flushPush(true); } // flush on leave
+  });
+  window.addEventListener('focus', _safeReconcile);
+  window.addEventListener('online', _safeReconcile);
+  window.addEventListener('pagehide', () => {
+    if (_cloudReady && _pushTimer) { clearTimeout(_pushTimer); _flushPush(true); }
   });
 }
